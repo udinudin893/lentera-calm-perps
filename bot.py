@@ -204,31 +204,64 @@ def place_order(api_key: str, commit8: str, state: dict, symbol: str,
     qty = round(qty, decimals)
     if qty < min_qty:
         return None
-    state["counter"] = int(state.get("counter", 0)) + 1
-    client_id = f"mf1.{commit8}.{state['counter']}"
+    def next_id() -> str:
+        state["counter"] = int(state.get("counter", 0)) + 1
+        # Persist the counter BEFORE sending: if the connection drops
+        # after the server accepted the order, the next tick must never
+        # reuse this client_order_id with a different body (the API
+        # rightly answers 409 idempotency_conflict).
+        if not dry_run:
+            save_state(state)
+        return f"mf1.{commit8}.{state['counter']}"
+
+    client_id = next_id()
     base = {"client_order_id": client_id, "symbol": symbol,
             "asset_class": "crypto", "side": side,
             "qty": fmt_qty(qty, decimals)}
     if dry_run:
         print(f"[dry] {side} {base['qty']} {symbol} @~{ref_price} ({client_id})")
         return {"dry_run": True, "client_order_id": client_id}
+    payload = {**base, "type": "market", "time_in_force": "gtc"}
     try:
-        accepted = api("/v1/orders", api_key,
-                       payload={**base, "type": "market",
-                                "time_in_force": "gtc"})
+        accepted = api("/v1/orders", api_key, payload=payload)
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
         print(f"market order rejected ({exc.code}): {body[:200]}; "
               "retrying as near-touch limit", file=sys.stderr)
         limit = ref_price * (1.002 if side == "buy" else 0.998)
+        # A different body needs a fresh client_order_id.
+        client_id = next_id()
         accepted = api("/v1/orders", api_key,
-                       payload={**base, "type": "limit",
+                       payload={**base, "client_order_id": client_id,
+                                "type": "limit",
                                 "limit_price": f"{limit:.4f}",
                                 "time_in_force": "gtc"})
+    except RuntimeError:
+        # Connection dropped mid-flight: the order may already exist.
+        # Look it up by client_order_id; only if it truly is absent is
+        # resending the identical body safe (idempotency key).
+        existing = find_order(api_key, client_id)
+        if existing is not None:
+            print(f"{side} {base['qty']} {symbol} -> recovered after "
+                  f"dropped connection, status={existing.get('status')} "
+                  f"filled={existing.get('filled_qty')} ({client_id})")
+            return existing
+        accepted = api("/v1/orders", api_key, payload=payload)
     order = accepted.get("order", accepted)
     print(f"{side} {base['qty']} {symbol} -> status={order.get('status')} "
           f"filled={order.get('filled_qty')} ({client_id})")
     return order
+
+
+def find_order(api_key: str, client_id: str) -> dict | None:
+    try:
+        data = api("/v1/orders", api_key)
+    except Exception:
+        return None
+    for item in data.get("items", []) if isinstance(data, dict) else []:
+        if item.get("client_order_id") == client_id:
+            return item
+    return None
 
 
 def trend_scale(state: dict, symbol: str, price: float) -> float:
@@ -265,8 +298,12 @@ def tick(api_key: str, commit8: str, dry_run: bool) -> int:
         for symbol in LEGS:
             held = positions.get(symbol, 0.0)
             if held > 0 and symbol in prices:
-                place_order(api_key, commit8, state, symbol, "sell",
-                            held * fraction, prices[symbol], dry_run)
+                try:
+                    place_order(api_key, commit8, state, symbol, "sell",
+                                held * fraction, prices[symbol], dry_run)
+                except Exception as exc:
+                    print(f"{symbol} sell failed ({exc}); "
+                          "continuing with other legs", file=sys.stderr)
         fired.add(label)
 
     # Daily tail / take-profit rules, each at most once per UTC day.
@@ -303,8 +340,12 @@ def tick(api_key: str, commit8: str, dry_run: bool) -> int:
             qty = abs(step_usd) / price
             if side == "sell":
                 qty = min(qty, max(positions.get(symbol, 0.0), 0.0))
-            place_order(api_key, commit8, state, symbol, side, qty,
-                        price, dry_run)
+            try:
+                place_order(api_key, commit8, state, symbol, side, qty,
+                            price, dry_run)
+            except Exception as exc:
+                print(f"{symbol} {side} failed ({exc}); "
+                      "continuing with other legs", file=sys.stderr)
 
     state["fired"] = sorted(fired)
     if not dry_run:
